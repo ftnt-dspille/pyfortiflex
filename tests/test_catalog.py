@@ -15,6 +15,26 @@ from pyfortiflex import (
 from pyfortiflex.catalog import product_type_for
 
 
+def test_fortimanager_parameters_108_to_110_are_named():
+    """Ids 108-110 were read back from live FortiManager configs (service package,
+    add-ons, FortiAI tokens). They are free values until their full code lists are known."""
+    spec = describe_product("FMG")
+    by_key = {p["key"]: p for p in spec["parameters"]}
+    assert by_key["managed_devices"]["id"] == 30
+    assert by_key["adoms"]["required"] is True and by_key["managed_devices"]["required"] is False
+    assert by_key["service_package"]["id"] == 108 and by_key["service_package"]["values"] is None
+    assert by_key["addons"]["id"] == 109
+    assert by_key["fortiai_tokens"]["id"] == 110
+    assert build_parameters(
+        "FMG",
+        {"service_package": "FMGFC247", "addons": "NONE", "fortiai_tokens": 1000000},
+    ) == [
+        {"id": 108, "value": "FMGFC247"},
+        {"id": 109, "value": "NONE"},
+        {"id": 110, "value": "1000000"},
+    ]
+
+
 def test_describe_product_lists_codes_without_argument():
     codes = {p["code"]: p["product_type_id"] for p in describe_product()["products"]}
     assert codes == {"FGT": 1, "FGT-ALC": 4, "FMG": 2, "FAZ": 7, "FSR": 10, "SOAR": 10}

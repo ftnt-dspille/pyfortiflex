@@ -28,6 +28,7 @@ class ParamSpec:
     id: int  # FortiFlex parameter id
     label: str
     values: Mapping[str, str] | None = None  # code -> description; None = free value
+    required: bool = False  # FortiFlex refuses a config create without it
 
     def resolve(self, value: object) -> str:
         """The wire value for ``value``: a code, or a description matched to its code."""
@@ -116,7 +117,14 @@ _PRODUCTS: dict[int, ProductSpec] = {
         "FortiManager VM",
         (
             ParamSpec("managed_devices", 30, "Managed Devices"),
-            ParamSpec("adoms", 9, "ADOMs"),
+            # Required: FortiFlex refuses a create without it (observed 400 "Please provide value for mandatory...").
+            ParamSpec("adoms", 9, "ADOMs", required=True),
+            # 108-110 were read back from live FortiManager configs. Observed values only
+            # (FMGFC247, FMGFCEL; NONE, FMGAISN; a token count), so none is restricted:
+            # an unseen code passes through and FortiFlex decides whether it is valid.
+            ParamSpec("service_package", 108, "Service Package"),
+            ParamSpec("addons", 109, "Addons"),
+            ParamSpec("fortiai_tokens", 110, "FortiAI Additional Tokens"),
         ),
     ),
     4: ProductSpec(
@@ -256,6 +264,7 @@ def describe_product(product: str | int | None = None) -> dict[str, Any]:
                 "key": p.key,
                 "id": p.id,
                 "label": p.label,
+                "required": p.required,
                 "values": dict(p.values) if p.values else None,
             }
             for p in spec.params
