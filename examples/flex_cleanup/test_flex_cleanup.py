@@ -39,6 +39,7 @@ class FakeFlex:
     def __init__(self, ents):
         self.ents = {e["serialNumber"]: dict(e) for e in ents}
         self.stopped: list[str] = []
+        self.account_ids: list = []
 
     def programs(self):
         return [{"serialNumber": "ELAVM1"}]
@@ -47,10 +48,11 @@ class FakeFlex:
         return [{"id": 1, "name": "FGT lab", "productType": {"name": "FortiGate-VM"}},
                 {"id": 2, "name": "EDR", "productType": {"name": "FortiEDR"}}]
 
-    def entitlements(self, program_serial=None, config_id=None, **_):
+    def entitlements(self, program_serial=None, config_id=None, account_id=None, **_):
+        self.account_ids.append(account_id)
         return [dict(e) for e in self.ents.values()]
 
-    def points(self, sn, start, end):
+    def points(self, sn, start, end, account_id=None):
         return [{"serialNumber": "FGVM-NEVER", "points": 4.5}]
 
     def stop_entitlement(self, serial):
@@ -274,3 +276,18 @@ def test_collect_aws_reads_tags_user_data_and_image(monkeypatch):
     d = devs[0]
     assert d.name == "lab-fgt" and d.is_fortinet and "TOKEC2XYZ" in d.blob
     assert d.where == "123/us-east-2"
+
+
+def test_owner_description_matches_fabric_on_another_pod():
+    moved = D("fabric-studio", "fgt", where="pod-c.example.net", group="gone")
+    v = rows(devices=DEVICES + [moved])
+    assert v["FGVM-ORPH"].verdict == "IN_USE"
+    never = fc.classify(ent("X", token_status="NOTUSED", desc="fabric gone node fgt pod p"),
+                        "FortiGate-VM", fc.Scan([moved], set(), {}))
+    assert never[0] == "IN_USE"
+
+
+def test_account_id_reaches_fortiflex(wired):
+    flex, _ = wired
+    fc.main(["--fs-host", POD, "--account-id", "42"])
+    assert flex.account_ids and set(flex.account_ids) == {42}

@@ -43,7 +43,8 @@ entitlement that is STOPPED. An ACTIVE serial is never decommissioned.
 Credentials
 -----------
 FortiFlex + Asset Management: one FortiCloud IAM API user with both
-permissions, FORTIFLEX_USER / FORTIFLEX_PASS. Org-scope users add --account-id.
+permissions, FORTIFLEX_USER / FORTIFLEX_PASS. Org-scope users add --account-id
+(used for FortiFlex and Asset Management calls alike).
 Fabric Studio: FABRICSTUDIO_USERNAME / FABRICSTUDIO_PASSWORD, ~/.fabric_studio
 ([default] or a [<host>] section), or a macOS Keychain item named by
 FABRICSTUDIO_KEYCHAIN_SERVICE (account = host). Hosts: --fs-host (repeat), --fs-hosts-file, FABRICSTUDIO_HOSTS.
@@ -297,7 +298,10 @@ def collect_aws(profiles: list[str]) -> list[Device]:
 def collect_azure() -> list[Device]:
     from azure.identity import DefaultAzureCredential  # noqa: PLC0415
     from azure.mgmt.compute import ComputeManagementClient  # noqa: PLC0415
-    from azure.mgmt.resource import SubscriptionClient  # noqa: PLC0415
+    try:
+        from azure.mgmt.resource import SubscriptionClient  # noqa: PLC0415
+    except ImportError:  # azure-mgmt-resource >= 25 moved it
+        from azure.mgmt.resource.subscriptions import SubscriptionClient  # noqa: PLC0415
 
     cred = DefaultAzureCredential()
     out: list[Device] = []
@@ -466,6 +470,12 @@ def classify(ent: dict[str, Any], product: str, scan: Scan) -> tuple[str, str, l
     m_api = FS_API_RX.match(desc)
     if not hits and m_api:
         hits = [d for d in scan.devices if m_api.group(1) in d.blob]
+    m_owner = OWNER_RX.match(desc)
+    if not hits and m_owner:
+        # The fabric may have moved pods since the description was written, so
+        # look for that fabric + node on every pod read, not only the named one.
+        hits = [d for d in scan.devices if d.source == "fabric-studio"
+                and d.group == m_owner.group(1) and d.name == m_owner.group(2)]
     if not hits and desc and not OWNER_RX.match(desc):
         hits = [d for d in scan.devices if _named_in(desc, d)]
     if hits:
@@ -479,11 +489,11 @@ def classify(ent: dict[str, Any], product: str, scan: Scan) -> tuple[str, str, l
     if not used:
         return "NEVER_USED", "token never redeemed and nothing holds it", []
 
-    m_owner = OWNER_RX.match(desc)
     if m_owner and m_owner.group(3):
         pod = _norm_host(m_owner.group(3))
         if pod in scan.hosts_read:
-            return "ORPHANED", f"its node {m_owner.group(1)}/{m_owner.group(2)} is gone from pod {pod}", []
+            return "ORPHANED", (f"no pod has node {m_owner.group(1)}/{m_owner.group(2)} "
+                                f"(written for pod {pod})"), []
         return "REVIEW", f"owned by pod {pod}, which this run did not read", []
     if scan.failed:
         return "REVIEW", ("redeemed and not found, but these were not read: "
@@ -494,7 +504,8 @@ def classify(ent: dict[str, Any], product: str, scan: Scan) -> tuple[str, str, l
 
 
 # ── Main ────────────────────────────────────────────────────────────────────
-def build_rows(flex: FortiFlexClient, scan: Scan, points_days: int) -> list[Row]:
+def build_rows(flex: FortiFlexClient, scan: Scan, points_days: int,
+               account_id: int | None = None) -> list[Row]:
     configs = {c.get("id", c.get("configId")): c for c in flex.configs()}
     rows: list[Row] = []
     points: dict[str, float] = {}
@@ -506,11 +517,11 @@ def build_rows(flex: FortiFlexClient, scan: Scan, points_days: int) -> list[Row]
             end = date.today()
             try:
                 for p in flex.points(sn, (end - timedelta(days=points_days)).isoformat(),
-                                     end.isoformat()):
+                                     end.isoformat(), account_id=account_id):
                     points[str(p.get("serialNumber"))] = float(p.get("points") or 0)
             except Exception as e:  # noqa: BLE001 -- points are a nice-to-have
                 print(f"note: points for program {sn} unavailable ({e})", file=sys.stderr)
-        for ent in flex.entitlements(program_serial=sn):
+        for ent in flex.entitlements(program_serial=sn, account_id=account_id):
             cfg = configs.get(ent.get("configId")) or {}
             product = str((cfg.get("productType") or {}).get("name") or "")
             verdict, reason, hits = classify(ent, product, scan)
@@ -627,7 +638,7 @@ def main(argv: list[str] | None = None) -> int:
 
     flex = FortiFlexClient.from_env()
     scan = scan_everything(args)
-    rows = build_rows(flex, scan, args.points_days)
+    rows = build_rows(flex, scan, args.points_days, args.account_id)
 
     assets: AssetMgmt | None = None
     if not args.no_assets:
@@ -699,7 +710,7 @@ def main(argv: list[str] | None = None) -> int:
     for r in to_stop:
         try:
             flex.stop_entitlement(r.serial)
-            now = _find(flex, r.serial)
+            now = _find(flex, r.serial, args.account_id)
             print(f"stopped {r.serial}: status now {now.get('status', '?')}")
             if str(now.get("status", "")).upper() == "STOPPED":
                 stopped_ok.add(r.serial)
@@ -731,10 +742,10 @@ def main(argv: list[str] | None = None) -> int:
     return 1 if failed else 0
 
 
-def _find(flex: FortiFlexClient, serial: str) -> dict[str, Any]:
+def _find(flex: FortiFlexClient, serial: str, account_id: int | None = None) -> dict[str, Any]:
     """Read one entitlement back after a change (the list call has no serial filter)."""
     for prog in flex.programs():
-        for e in flex.entitlements(program_serial=prog.get("serialNumber")):
+        for e in flex.entitlements(program_serial=prog.get("serialNumber"), account_id=account_id):
             if e.get("serialNumber") == serial:
                 return dict(e)
     return {}

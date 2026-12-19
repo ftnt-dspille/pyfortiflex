@@ -41,5 +41,5 @@ The listing also names running Fortinet VMs that matched no license. A license
 pasted in by hand after boot leaves nothing the cloud API can see, so check that
 list before stopping UNCLAIMED licenses.
 
-Org-scope API users add `--account-id` (or `FORTICLOUD_ACCOUNT_ID`).
+Org-scope API users add `--account-id` (or `FORTICLOUD_ACCOUNT_ID`); it goes to FortiFlex and Asset Management.
 Tests (offline, no network): `pytest test_flex_cleanup.py`
