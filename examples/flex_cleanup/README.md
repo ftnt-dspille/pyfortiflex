@@ -37,6 +37,21 @@ licenses (FortiEDR, FortiSASE ...) and anything a pod or cloud that failed to re
 could be holding; those are stopped only when named with `--serial`.
 `--decommission` only acts on serials whose entitlement is STOPPED.
 
+## Serials read from the devices
+
+Fabric Studio's device records rarely hold the license serial, so running
+devices can look unlicensed. Read each running Fortinet device's own serial
+(for example `get system status` on FortiGate, FortiManager, FortiAnalyzer) and
+pass the results with `--device-serials serials.json`:
+
+```json
+[{"pod": "pod-a.example.net", "fabric": "lab", "device": "fgt1",
+  "serial": "Serial-Number: FGVMXXXXXXXXXXXX"}]
+```
+
+`serial` can be the serial or the raw output it was read from. A license whose
+serial a device reports is IN_USE, whatever else the listing says.
+
 The listing also names running Fortinet VMs that matched no license. A license
 pasted in by hand after boot leaves nothing the cloud API can see, so check that
 list before stopping UNCLAIMED licenses.

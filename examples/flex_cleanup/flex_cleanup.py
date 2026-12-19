@@ -15,7 +15,8 @@ cloud API can see. Nothing changes unless you pass --stop / --decommission AND
 
 How a license is matched to an instance
 ---------------------------------------
-Every string in the instance's record is searched for the entitlement's serial
+Serials read from the devices themselves (--device-serials) count first and
+most. Every string in the instance's record is searched for the entitlement's serial
 and current token: Fabric Studio device JSON; EC2 tags + user data; Azure tags +
 userData; OCI tags + metadata (user_data decoded). A Fabric Studio-made
 description ``API:<uuid>`` is matched on the uuid. A description that names an
@@ -537,6 +538,50 @@ def build_rows(flex: FortiFlexClient, scan: Scan, points_days: int,
     return rows
 
 
+SERIAL_RX = re.compile(
+    r"(?:Serial[-_ ]?(?:Number|No\.?)|serialNumber|\"serial\")\s*[:=]\s*\"?([A-Z0-9][A-Z0-9-]{7,19})", re.I)
+
+
+def parse_serial(text: str) -> str:
+    """The serial in a device's own output: FortiOS-style ``get system status``
+    (FGT, FMG, FAZ, FAC, FSM), ``Serial No: ...`` lines, or JSON. A bare serial
+    passes through."""
+    text = str(text or "").strip()
+    m = SERIAL_RX.search(text)
+    if m:
+        return m.group(1).upper()
+    return text.upper() if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{7,19}", text) else ""
+
+
+def load_device_serials(path: str, scan: Scan) -> tuple[int, int]:
+    """Merge serials read from the devices themselves into the scan.
+
+    ``path`` is JSON: a list of {"pod", "fabric", "device", "serial"} where
+    ``serial`` is the serial or the raw output it was read from. This is the
+    strongest match there is: the device reports the license it runs on.
+    Returns (matched to a known device, added as a new device)."""
+    with open(path) as f:
+        entries = json.load(f)
+    matched = added = 0
+    for e in entries:
+        serial = parse_serial(e.get("serial", ""))
+        if not serial:
+            continue
+        pod, fabric, name = _norm_host(str(e.get("pod", ""))), str(e.get("fabric", "")), str(e.get("device", ""))
+        dev = next((d for d in scan.devices if d.source == "fabric-studio" and d.where == pod
+                    and d.group == fabric and d.name == name), None)
+        if dev:
+            dev.blob += f" probed-serial:{serial}"
+            matched += 1
+        else:
+            scan.devices.append(Device(
+                source="fabric-studio", where=pod, group=fabric, name=name, kind="probed",
+                state=str(e.get("state") or "running"), is_fortinet=True,
+                blob=f"probed-serial:{serial}"))
+            added += 1
+    return matched, added
+
+
 def unmatched_fortinet(scan: Scan, rows: list[Row]) -> list[Device]:
     """Running Fortinet VMs that matched no license: licensed by hand, by another
     account, or PAYG. Shown so nothing they need is stopped blindly."""
@@ -614,6 +659,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--fs-host", action="append", default=[], help="Fabric Studio pod (repeat)")
     ap.add_argument("--fs-hosts-file", help="file with one Fabric Studio host per line")
+    ap.add_argument("--device-serials", metavar="FILE",
+                    help="JSON list of {pod, fabric, device, serial} read from the devices themselves")
     ap.add_argument("--clouds", default="aws,azure,oci",
                     help="clouds to scan (comma list, '' for none). Default: aws,azure,oci")
     ap.add_argument("--aws-profile", action="append", default=[], help="AWS profile (repeat)")
@@ -638,6 +685,9 @@ def main(argv: list[str] | None = None) -> int:
 
     flex = FortiFlexClient.from_env()
     scan = scan_everything(args)
+    if args.device_serials:
+        m, a = load_device_serials(args.device_serials, scan)
+        print(f"device serials: {m} matched to Fabric Studio devices, {a} added", file=sys.stderr)
     rows = build_rows(flex, scan, args.points_days, args.account_id)
 
     assets: AssetMgmt | None = None

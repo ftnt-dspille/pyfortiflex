@@ -291,3 +291,26 @@ def test_account_id_reaches_fortiflex(wired):
     flex, _ = wired
     fc.main(["--fs-host", POD, "--account-id", "42"])
     assert flex.account_ids and set(flex.account_ids) == {42}
+
+
+def test_parse_serial_from_device_output():
+    assert fc.parse_serial("Version: FortiGate-VM64 v7.6.1\nSerial-Number: FGVMMLTM26099999\n") == "FGVMMLTM26099999"
+    assert fc.parse_serial("Serial Number: FMVMMLTM26001111") == "FMVMMLTM26001111"
+    assert fc.parse_serial('{"serial": "FSRVMOTM26000777"}') == "FSRVMOTM26000777"
+    assert fc.parse_serial("fsrvmotm26000777") == "FSRVMOTM26000777"
+    assert fc.parse_serial("no serial here, sorry") == ""
+
+
+def test_device_serials_turn_unclaimed_into_in_use(tmp_path):
+    import json as _json
+    f = tmp_path / "serials.json"
+    f.write_text(_json.dumps([
+        {"pod": POD, "fabric": "g", "device": "soar", "serial": "Serial-Number: FGVM-LOOSE"},
+        {"pod": "pod-z.example.net", "fabric": "f", "device": "new", "serial": "FGVMNEVER99"},
+    ]))
+    scan = fc.Scan(devices=[D("fabric-studio", "soar", blob="serial FSRVM-INUSE")],
+                   hosts_read={POD}, failed={})
+    assert fc.load_device_serials(str(f), scan) == (1, 1)
+    v = {r.serial: r for r in fc.build_rows(FakeFlex(ENTS), scan, 0)}
+    assert v["FGVM-LOOSE"].verdict == "IN_USE"
+    assert len(scan.devices) == 2 and scan.devices[1].is_fortinet
