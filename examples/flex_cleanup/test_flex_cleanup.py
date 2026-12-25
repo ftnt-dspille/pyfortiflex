@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -85,7 +86,7 @@ def test_verdicts():
     assert v["FGVM-NEVER"].verdict == "NEVER_USED"
     assert v["FGVM-NEVER"].points_window == 4.5
     assert v["FGVM-ORPH"].verdict == "ORPHANED"
-    assert v["FGVM-FSAPI"].verdict == "ORPHANED"
+    assert v["FGVM-FSAPI"].verdict == "REVIEW"            # the uuid names no device
     assert v["FGVM-OFF"].verdict == "DEVICE_OFF"
     assert v["FGVM-EC2"].verdict == "IN_USE" and "aws:" in v["FGVM-EC2"].reason
     assert v["FGVM-AZNAME"].verdict == "IN_USE"          # description names the Azure VM
@@ -99,7 +100,7 @@ def test_anything_not_read_keeps_redeemed_licenses_in_review():
     v = rows(failed={"oci": "no config"})
     assert v["FGVM-LOOSE"].verdict == "REVIEW" and "oci" in v["FGVM-LOOSE"].reason
     assert v["FGVM-FSAPI"].verdict == "REVIEW"
-    assert v["FGVM-NEVER"].verdict == "NEVER_USED"      # never redeemed: safe either way
+    assert v["FGVM-NEVER"].verdict == "REVIEW"           # a renewed token also reads NOTUSED
 
 
 def test_fs_uuid_match_counts_as_in_use():
@@ -145,8 +146,16 @@ class FakeAssets:
         return {}
 
 
+def keep_file(tmp_path, *rules, must_read=()):
+    f = tmp_path / "keep.json"
+    f.write_text(json.dumps({"keep": list(rules) or [{"why": "other", "serial": "NOT-HERE"}],
+                             "must_read": list(must_read)}))
+    return str(f)
+
+
 @pytest.fixture
-def wired(monkeypatch):
+def wired(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLEX_KEEP_FILE", keep_file(tmp_path))
     flex = FakeFlex(ENTS)
     assets = FakeAssets()
     monkeypatch.setenv("FORTIFLEX_USER", "u")
@@ -185,7 +194,7 @@ def test_stop_without_yes_is_a_dry_run(wired, capsys):
 def test_stop_and_decommission(wired):
     flex, assets = wired
     assert fc.main(["--fs-host", POD, "--stop", "--decommission", "--yes"]) == 0
-    assert sorted(flex.stopped) == ["FGVM-FSAPI", "FGVM-LOOSE", "FGVM-NEVER", "FGVM-ORPH"]
+    assert sorted(flex.stopped) == ["FGVM-LOOSE", "FGVM-NEVER", "FGVM-ORPH"]
     assert sorted(assets.decom) == ["FGVM-LOOSE", "FGVM-NEVER", "FGVM-ORPH", "FGVM-STOPPED"]
 
 
@@ -195,7 +204,7 @@ def test_failed_cloud_blocks_unclaimed_stops(wired, monkeypatch):
         raise RuntimeError("no creds")
     monkeypatch.setitem(fc.CLOUDS, "oci", boom)
     fc.main(["--fs-host", POD, "--stop", "--yes"])
-    assert sorted(flex.stopped) == ["FGVM-NEVER", "FGVM-ORPH"]
+    assert flex.stopped == []
 
 
 def test_serial_limits_the_action(wired):
@@ -314,3 +323,73 @@ def test_device_serials_turn_unclaimed_into_in_use(tmp_path):
     v = {r.serial: r for r in fc.build_rows(FakeFlex(ENTS), scan, 0)}
     assert v["FGVM-LOOSE"].verdict == "IN_USE"
     assert len(scan.devices) == 2 and scan.devices[1].is_fortinet
+
+
+# ── Keep list ───────────────────────────────────────────────────────────────
+ACT = ["--fs-host", POD, "--stop", "--decommission"]
+
+
+@pytest.mark.parametrize("flag", ["--stop", "--decommission"])
+def test_no_keep_list_means_no_action(wired, monkeypatch, flag):
+    flex, assets = wired
+    monkeypatch.delenv("FLEX_KEEP_FILE")
+    assert fc.main(["--fs-host", POD, flag, "--yes"]) == 2
+    assert flex.stopped == [] and assets.decom == []
+
+
+@pytest.mark.parametrize("text", [
+    "not json", "[]", '{"keep": []}', '{"keep": [{"serial": "X"}]}', '{"keep": [{"why": "x"}]}',
+    '{"keep": [{"why": "x", "serail": "X"}]}', '{"keep": [{"why": "x", "pod": ""}]}',
+    '{"keep": [{"why": "x", "pod": "p"}], "mustread": []}',
+])
+def test_unclear_keep_list_means_no_action(wired, tmp_path, text):
+    flex, assets = wired
+    f = tmp_path / "bad.json"
+    f.write_text(text)
+    assert fc.main([*ACT, "--keep", str(f), "--yes"]) == 2
+    assert flex.stopped == [] and assets.decom == []
+
+
+@pytest.mark.parametrize("rule, kept", [
+    ({"serial": "FGVM-LOOSE"}, {"FGVM-LOOSE"}),
+    ({"serial": "FGVM-STOPPED"}, {"FGVM-STOPPED"}),      # stopped, but its asset stays registered
+    ({"pod": POD}, {"FSRVM-INUSE", "FGVM-ORPH", "FGVM-OFF"}),
+    ({"fabric": "gone"}, {"FGVM-ORPH"}),
+    ({"description": "customer cloud"}, {"FGVM-LOOSE"}),
+    ({"config": "EDR"}, {"FEDR-SVC"}),
+    ({"config": "2"}, {"FEDR-SVC"}),
+    ({"fabric": "gone", "pod": "pod-z.example.net"}, set()),   # every field has to match
+])
+def test_kept_licenses_are_never_touched(wired, tmp_path, capsys, rule, kept):
+    flex, assets = wired
+    keep = keep_file(tmp_path, {"why": "lab", **rule})
+    assert fc.main([*ACT, "--include-device-off", "--keep", keep, "--yes"]) == 0
+    out = capsys.readouterr().out
+    assert {ln.split()[1] for ln in out.splitlines() if ln.startswith("KEEP ")} == kept
+    assert not kept & {*flex.stopped, *assets.decom}
+    assert set(flex.stopped) == {"FGVM-LOOSE", "FGVM-NEVER", "FGVM-ORPH", "FGVM-OFF"} - kept
+
+
+def test_naming_a_kept_serial_is_refused(wired, tmp_path):
+    flex, assets = wired
+    keep = keep_file(tmp_path, {"why": "lab", "serial": "FGVM-LOOSE"})
+    assert fc.main([*ACT, "--serial", "FGVM-LOOSE", "--serial", "FGVM-NEVER", "--keep", keep,
+                    "--yes"]) == 2
+    assert flex.stopped == [] and assets.decom == []
+
+
+def test_unread_lab_pod_blocks_the_run(wired, tmp_path, capsys):
+    flex, assets = wired
+    keep = keep_file(tmp_path, must_read=[POD, "pod-b.example.net"])
+    assert fc.main([*ACT, "--keep", keep]) == 0
+    assert "BLOCKED" in capsys.readouterr().out
+    assert fc.main([*ACT, "--keep", keep, "--yes"]) == 2
+    assert flex.stopped == [] and assets.decom == []
+
+
+def test_pod_rule_does_not_match_a_longer_address():
+    keep = fc.Keep([{"why": "lab", "pod": "192.0.2.1"}], set())
+    assert keep.reason("X", 1, "c", "fabric f node n pod 192.0.2.1", [])
+    assert keep.reason("X", 1, "c", "192.0.2.1:13001 (2026-01-01)", [])
+    assert not keep.reason("X", 1, "c", "fabric f node n pod 192.0.2.10", [])
+    assert not keep.reason("X", 1, "c", "fabric f node n pod 192.0.2.1.example.net", [])

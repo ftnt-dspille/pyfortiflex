@@ -24,8 +24,15 @@ instance id or Name tag counts too (a weak match, but it only ever keeps a
 license). pyfortiflex owner descriptions (``fabric X node Y pod Z``) are matched
 on the pod.
 
+The keep list
+-------------
+``--keep FILE`` (or FLEX_KEEP_FILE) names what must never be stopped or
+decommissioned. It wins over every verdict and over --serial, and --stop and
+--decommission refuse to run without one. See the README for the format.
+
 Verdicts
 --------
+KEEP          on the keep list. Never stopped, never decommissioned.
 IN_USE        ACTIVE and held by an instance that is not known to be off.
 DEVICE_OFF    ACTIVE, held only by stopped / deallocated / uninstalled instances.
 NEVER_USED    ACTIVE, token never redeemed, nothing holds it.
@@ -441,6 +448,62 @@ class Scan:
     failed: dict[str, str]      # pod host or cloud name -> why it was not read
 
 
+KEEP_FIELDS = ("serial", "pod", "fabric", "config", "description")
+
+
+@dataclass
+class Keep:
+    """What must never be stopped or decommissioned."""
+
+    rules: list[dict[str, str]]
+    must_read: set[str]         # pods a real run has to read first
+
+    def reason(self, serial: str, config_id: Any, config: str, desc: str,
+               hits: list[Device]) -> str | None:
+        """Why this license is kept, or None. Every field of a rule has to match."""
+        m = OWNER_RX.match(desc.strip())
+        fabrics = {d.group.lower() for d in hits if d.source == "fabric-studio"}
+        pods = {d.where for d in hits if d.source == "fabric-studio"}
+        if m:
+            fabrics.add(m.group(1).lower())
+            pods.add(_norm_host(m.group(3) or ""))
+        for rule in self.rules:
+            tests = {
+                "serial": lambda v: v.upper() == serial.upper(),
+                "pod": lambda v: _norm_host(v) in pods or bool(re.search(
+                    rf"(?<![\w.-]){re.escape(_norm_host(v))}(?![\w-]|\.\w)", desc.lower())),
+                "fabric": lambda v: v.lower() in fabrics,
+                "config": lambda v: v in (str(config_id), config),
+                "description": lambda v: v.lower() in desc.lower(),
+            }
+            if all(tests[k](rule[k]) for k in KEEP_FIELDS if k in rule):
+                return rule["why"]
+        return None
+
+
+def load_keep(path: str) -> Keep:
+    """Read the keep list. Anything unclear is an error: a typo must not quietly
+    leave a license unprotected."""
+    with open(path) as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or set(data) - {"keep", "must_read"}:
+        raise ValueError('expected {"keep": [...], "must_read": [...]}')
+    rules = data.get("keep")
+    if not isinstance(rules, list) or not rules:
+        raise ValueError('"keep" is empty')
+    for i, rule in enumerate(rules, 1):
+        if not isinstance(rule, dict) or set(rule) - {"why", *KEEP_FIELDS}:
+            raise ValueError(f"rule {i}: use only why, {', '.join(KEEP_FIELDS)}")
+        if not all(isinstance(v, str) and v.strip() for v in rule.values()):
+            raise ValueError(f"rule {i}: every value must be non-empty text")
+        if "why" not in rule or len(rule) < 2:
+            raise ValueError(f"rule {i}: needs a why and at least one of {', '.join(KEEP_FIELDS)}")
+    must = data.get("must_read", [])
+    if not isinstance(must, list) or not all(isinstance(h, str) and h.strip() for h in must):
+        raise ValueError('"must_read" must be a list of pod names')
+    return Keep(rules=rules, must_read={_norm_host(h) for h in must})
+
+
 def _norm_host(h: str) -> str:
     return re.sub(r"^https?://", "", h or "").rstrip("/").split(":")[0].lower()
 
@@ -487,26 +550,32 @@ def classify(ent: dict[str, Any], product: str, scan: Scan) -> tuple[str, str, l
 
     if not _is_vm_product(product):
         return "REVIEW", f"{product} license, not a VM; check by hand", []
+    # Anything not read may hold the license, so these come before every verdict
+    # that --stop acts on. NOTUSED is no proof either: a token made again for a
+    # licensed device also reads NOTUSED.
+    pod = _norm_host(m_owner.group(3) or "") if m_owner else ""
+    if pod and pod not in scan.hosts_read:
+        return "REVIEW", f"owned by pod {pod}, which this run did not read", []
+    if scan.failed:
+        return "REVIEW", ("not found, but these were not read: "
+                          + ", ".join(sorted(scan.failed))), []
+    if m_api:
+        # The uuid is the API user's, the same on every license Fabric Studio
+        # makes, so it cannot show that the device is gone.
+        return "REVIEW", ("made by Fabric Studio, which does not say for which device; read "
+                          "the devices (--device-serials) or name it with --serial"), []
     if not used:
         return "NEVER_USED", "token never redeemed and nothing holds it", []
 
-    if m_owner and m_owner.group(3):
-        pod = _norm_host(m_owner.group(3))
-        if pod in scan.hosts_read:
-            return "ORPHANED", (f"no pod has node {m_owner.group(1)}/{m_owner.group(2)} "
-                                f"(written for pod {pod})"), []
-        return "REVIEW", f"owned by pod {pod}, which this run did not read", []
-    if scan.failed:
-        return "REVIEW", ("redeemed and not found, but these were not read: "
-                          + ", ".join(sorted(scan.failed))), []
-    if m_api:
-        return "ORPHANED", "made by Fabric Studio, but no device on any pod has it now", []
+    if pod:
+        return "ORPHANED", (f"no pod has node {m_owner.group(1)}/{m_owner.group(2)} "
+                            f"(written for pod {pod})"), []
     return "UNCLAIMED", "redeemed, but no Fabric Studio device or cloud VM holds it", []
 
 
 # ── Main ────────────────────────────────────────────────────────────────────
 def build_rows(flex: FortiFlexClient, scan: Scan, points_days: int,
-               account_id: int | None = None) -> list[Row]:
+               account_id: int | None = None, keep: Keep | None = None) -> list[Row]:
     configs = {c.get("id", c.get("configId")): c for c in flex.configs()}
     rows: list[Row] = []
     points: dict[str, float] = {}
@@ -527,10 +596,15 @@ def build_rows(flex: FortiFlexClient, scan: Scan, points_days: int,
             product = str((cfg.get("productType") or {}).get("name") or "")
             verdict, reason, hits = classify(ent, product, scan)
             serial = str(ent.get("serialNumber") or "")
+            cfg_name = str(cfg.get("name") or cfg.get("configName") or ent.get("configId") or "")
+            why = keep.reason(serial, ent.get("configId"), cfg_name,
+                              str(ent.get("description") or ""), hits) if keep else None
+            if why:
+                verdict, reason = "KEEP", f"{why} (without the keep list: {verdict}, {reason})"
             rows.append(Row(
                 serial=serial, status=str(ent.get("status") or ""),
                 token_status=str(ent.get("tokenStatus") or ""),
-                config=str(cfg.get("name") or cfg.get("configName") or ent.get("configId") or ""),
+                config=cfg_name,
                 product=product, description=str(ent.get("description") or ""),
                 verdict=verdict, reason=reason, devices=[d.label for d in hits],
                 points_window=points.get(serial),
@@ -591,7 +665,7 @@ def unmatched_fortinet(scan: Scan, rows: list[Row]) -> list[Device]:
 
 def print_table(rows: list[Row], points_days: int) -> None:
     order = {"NEVER_USED": 0, "ORPHANED": 1, "UNCLAIMED": 2, "DEVICE_OFF": 3, "REVIEW": 4,
-             "IN_USE": 5}
+             "IN_USE": 5, "KEEP": 6}
     rows = sorted(rows, key=lambda r: (order.get(r.verdict, 9), r.config, r.serial))
     pts_head = f"PTS/{points_days}d" if points_days else ""
     print(f"\n{'VERDICT':<11} {'SERIAL':<20} {'CONFIG':<26} {'TOKEN':<8} {pts_head:<9} "
@@ -680,15 +754,30 @@ def main(argv: list[str] | None = None) -> int:
                     help="decommission Asset Management products of STOPPED entitlements acted on")
     ap.add_argument("--serial", action="append", default=[],
                     help="act only on these serials (repeat); the only way to act on REVIEW/IN_USE")
+    ap.add_argument("--keep", metavar="FILE", default=os.environ.get("FLEX_KEEP_FILE"),
+                    help="keep list (JSON): never stopped or decommissioned, not even with --serial. "
+                         "Required by --stop and --decommission. Default: FLEX_KEEP_FILE")
     ap.add_argument("--yes", action="store_true", help="really do it (otherwise print the plan)")
     args = ap.parse_args(argv)
+
+    keep: Keep | None = None
+    if args.keep:
+        try:
+            keep = load_keep(args.keep)
+        except (OSError, ValueError) as e:
+            print(f"error: keep list {args.keep}: {e}", file=sys.stderr)
+            return 2
+    elif args.stop or args.decommission:
+        print("error: --stop and --decommission need a keep list (--keep FILE or FLEX_KEEP_FILE)",
+              file=sys.stderr)
+        return 2
 
     flex = FortiFlexClient.from_env()
     scan = scan_everything(args)
     if args.device_serials:
         m, a = load_device_serials(args.device_serials, scan)
         print(f"device serials: {m} matched to Fabric Studio devices, {a} added", file=sys.stderr)
-    rows = build_rows(flex, scan, args.points_days, args.account_id)
+    rows = build_rows(flex, scan, args.points_days, args.account_id, keep)
 
     assets: AssetMgmt | None = None
     if not args.no_assets:
@@ -727,6 +816,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: not in this account's FortiFlex list: {', '.join(unknown)}", file=sys.stderr)
         return 2
 
+    kept = [s for s in args.serial if by_serial[s].verdict == "KEEP"]
+    if kept:
+        print(f"error: on the keep list, take them off it first: {', '.join(kept)}", file=sys.stderr)
+        return 2
+
     to_stop: list[Row] = []
     if args.stop:
         if args.serial:
@@ -738,8 +832,8 @@ def main(argv: list[str] | None = None) -> int:
     decom: list[Row] = []
     if args.decommission:
         pool = [by_serial[s] for s in args.serial] if args.serial else rows
-        decom = [r for r in pool
-                 if (r.status.upper() == "STOPPED" or r.serial in stop_serials)
+        decom = [r for r in pool if r.verdict != "KEEP"
+                 and (r.status.upper() == "STOPPED" or r.serial in stop_serials)
                  and r.asset not in ("", "not listed") and not r.asset_decommissioned]
 
     print("\nPLAN")
@@ -751,6 +845,12 @@ def main(argv: list[str] | None = None) -> int:
     if not to_stop and not decom:
         print("  nothing to do")
         return 0
+    unread = sorted(keep.must_read - scan.hosts_read) if keep else []
+    if unread:
+        print(f"\nBLOCKED: these pods must be read first: {', '.join(unread)}")
+        if args.yes:
+            print("error: nothing was changed", file=sys.stderr)
+            return 2
     if not args.yes:
         print("\nDry run: add --yes to do the above.")
         return 0
