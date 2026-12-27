@@ -30,12 +30,16 @@ class FlexError(RuntimeError):
 
 
 def credentials_from_env() -> tuple[str, str] | None:
-    """``(api_id, password)`` from ``FORTIFLEX_USER`` / ``FORTIFLEX_PASS``, or None."""
-    api_id, password = (
-        os.environ.get("FORTIFLEX_USER"),
-        os.environ.get("FORTIFLEX_PASS"),
-    )
-    return (api_id, password) if api_id and password else None
+    """``(api_id, password)`` from ``FORTIFLEX_USER`` / ``FORTIFLEX_PASS``, falling
+    back to the older ``FORTIFLEX_API_ID`` / ``FORTIFLEX_PASSWORD`` names, or None."""
+    for id_var, pass_var in (
+        ("FORTIFLEX_USER", "FORTIFLEX_PASS"),
+        ("FORTIFLEX_API_ID", "FORTIFLEX_PASSWORD"),
+    ):
+        api_id, password = os.environ.get(id_var), os.environ.get(pass_var)
+        if api_id and password:
+            return api_id, password
+    return None
 
 
 def _drop_empty(payload: dict[str, Any]) -> dict[str, Any]:
@@ -54,6 +58,22 @@ def config_id_of(cfg: Config) -> int:
     if cid is None:
         raise FlexError(f"FortiFlex config has no id: {cfg}")
     return int(cid)
+
+
+def match_config(configs: list[Config], name: str) -> int:
+    """The id of the one config in ``configs`` named ``name`` (case-insensitive)."""
+    s = name.strip()
+    matches = [c for c in configs if _config_name(c).lower() == s.lower()]
+    if not matches:
+        names = ", ".join(_config_name(c) for c in configs) or "(none)"
+        raise FlexError(f"FortiFlex config {s!r} not found; available: {names}")
+    if len(matches) > 1:
+        raise FlexError(f"FortiFlex config name {s!r} is ambiguous ({len(matches)} matches)")
+    return config_id_of(matches[0])
+
+
+def _config_name(cfg: Config) -> str:
+    return str(cfg.get("name") or cfg.get("configName") or "")
 
 
 class FortiFlexClient:
@@ -130,12 +150,27 @@ class FortiFlexClient:
             if r.status_code >= 400:
                 raise FlexError(f"FortiFlex {path} failed ({r.status_code}): {r.text[:300]}")
             data = r.json() if r.content else {}
-            return data if isinstance(data, dict) else {"data": data}
+            data = data if isinstance(data, dict) else {"data": data}
+            # FortiFlex reports application errors as HTTP 200 with a non-zero
+            # ``status`` (0 = success), so check it here, not only the HTTP code.
+            status = data.get("status")
+            if isinstance(status, int) and status != 0:
+                detail = data.get("message") or r.text[:300]
+                raise FlexError(f"FortiFlex {path} returned status {status}: {detail}")
+            return data
         raise AssertionError("unreachable")  # pragma: no cover
 
     # ── programs and configs ───────────────────────────────────────────────
     def programs(self) -> list[Program]:
         return _items(self.post("programs/list"), "programs", Program)
+
+    def program_account_id(self, program_serial: str) -> int | None:
+        """The ``accountId`` of one program. Points and program-scoped entitlement lists
+        need it next to the serial (FortiFlex 400s without one)."""
+        for p in self.programs():
+            if str(p.get("serialNumber")) == program_serial and p.get("accountId") is not None:
+                return int(p["accountId"])
+        return None
 
     def configs(self, program_serial: str | None = None) -> list[Config]:
         """Configs of one program, or of every program when ``program_serial`` is
@@ -169,20 +204,7 @@ class FortiFlexClient:
         s = str(name_or_id).strip()
         if s.isdigit():
             return int(s)
-        configs = self.configs()
-        matches = [
-            c
-            for c in configs
-            if str(c.get("name") or c.get("configName") or "").lower() == s.lower()
-        ]
-        if not matches:
-            names = (
-                ", ".join(str(c.get("name") or c.get("configName")) for c in configs) or "(none)"
-            )
-            raise FlexError(f"FortiFlex config {s!r} not found; available: {names}")
-        if len(matches) > 1:
-            raise FlexError(f"FortiFlex config name {s!r} is ambiguous ({len(matches)} matches)")
-        return config_id_of(matches[0])
+        return match_config(self.configs(), s)
 
     def create_config(
         self,

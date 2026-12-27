@@ -27,10 +27,15 @@ classifiers = [
 dependencies = ["requests>=2.31"]
 
 [project.optional-dependencies]
-test = ["pytest>=7.0", "pytest-cov>=4.0"]
+# MCP server (pyfortiflex-mcp). Pinned to the 1.x FastMCP API.
+mcp = ["mcp>=1.2,<2"]
+test = ["pytest>=7.0", "pytest-cov>=4.0", "mcp>=1.2,<2"]
 typecheck = ["mypy>=1.13", "types-requests"]
 # Pinned so a local run and CI agree; bump deliberately.
 lint = ["ruff==0.17.3"]
+
+[project.scripts]
+pyfortiflex-mcp = "pyfortiflex.mcp_server:main"
 
 [project.urls]
 Homepage = "https://github.com/ftnt-dspille/pyfortiflex"
